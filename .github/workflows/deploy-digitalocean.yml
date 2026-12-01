@@ -16,20 +16,20 @@
 # under the License.
 #
 
-# Builds the Fineract image with Jib, pushes it to GHCR and deploys it to a
-# DigitalOcean droplet over SSH with docker compose (deploy/digitalocean/).
+# Builds the Fineract jar and deploys it to a DigitalOcean droplet over SSH, where it runs
+# as the systemd service "fineract" against the droplet's own PostgreSQL. The droplet is
+# prepared once with deploy/digitalocean/setup-server.sh.
 #
 # Secrets (environment "digitalocean" or repository level):
 #   DO_SSH_HOST              droplet IP or hostname
-#   DO_SSH_USER              SSH user (must be able to run docker)
-#   DO_SSH_PRIVATE_KEY       private key whose public key is in the user's authorized_keys
-#   DO_SSH_KNOWN_HOSTS       optional, output of `ssh-keyscan <host>`; falls back to a live keyscan
-#   POSTGRES_PASSWORD        PostgreSQL superuser password
-#   FINERACT_DB_PASSWORD     password of the database user Fineract connects with
+#   DO_SSH_USER              SSH user created by setup-server.sh (deploy)
+#   DO_SSH_PRIVATE_KEY       private key whose public key was given to setup-server.sh
+#   DO_SSH_KNOWN_HOSTS       optional, output of `ssh-keyscan -H <host>`; falls back to a live keyscan
+#   FINERACT_DB_PASSWORD     password of the "fineract" PostgreSQL role (same as given to setup-server.sh)
 #   FINERACT_MASTER_PASSWORD Fineract master password (encrypts tenant DB passwords)
 #
 # Variables (optional):
-#   DO_SSH_PORT (22), DEPLOY_PATH (/opt/fineract), FINERACT_TIMEZONE (Asia/Baku), FINERACT_JAVA_XMX (2g)
+#   DO_SSH_PORT (22), FINERACT_TIMEZONE (Asia/Baku), FINERACT_JAVA_XMX (1g)
 
 name: Deploy to DigitalOcean
 
@@ -49,15 +49,10 @@ permissions:
   contents: read
 
 jobs:
-  build-image:
-    name: Build and push image
+  build-jar:
+    name: Build jar
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.meta.outputs.image }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
@@ -83,53 +78,44 @@ jobs:
           max-heap: '4g'
           workers-max: '2'
 
-      - name: Compute image name
-        id: meta
-        run: |
-          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tag="$(git rev-parse --short=12 HEAD)"
-          {
-            echo "repo=$repo"
-            echo "tag=$tag"
-            echo "image=$repo:$tag"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Build Avro Java SDK
         run: ./gradlew --no-daemon --console=plain :fineract-avro-schemas:buildJavaSdk
 
-      - name: Build and push image to GHCR
-        env:
-          IMAGE_REPO: ${{ steps.meta.outputs.repo }}
-          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Fineract jar
+        run: ./gradlew --no-daemon --console=plain :fineract-provider:bootJar -x test -x cucumber -x buildJavaSdk
+
+      - name: Collect jar
         run: |
-          ./gradlew --no-daemon --console=plain :fineract-provider:jib -x test -x cucumber -x buildJavaSdk \
-            -Djib.to.image="$IMAGE_REPO" \
-            -Djib.to.tags="$IMAGE_TAG,latest" \
-            -Djib.to.auth.username="$GITHUB_ACTOR" \
-            -Djib.to.auth.password="$GHCR_TOKEN" \
-            -Djib.container.labels="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          jar="$(find fineract-provider/build/libs -maxdepth 1 -name 'fineract-provider*.jar' ! -name '*-plain.jar' | head -n 1)"
+          if [ -z "$jar" ]; then
+            echo "::error::Boot jar not found in fineract-provider/build/libs"
+            ls -la fineract-provider/build/libs || true
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$jar" dist/fineract-provider.jar
+          ls -la dist
+
+      - name: Upload jar
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fineract-jar-${{ github.run_id }}
+          path: dist/fineract-provider.jar
+          if-no-files-found: error
+          retention-days: 3
 
   deploy:
     name: Deploy to droplet
-    needs: build-image
+    needs: build-jar
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: digitalocean
-    permissions:
-      contents: read
-      packages: read
-    env:
-      IMAGE: ${{ needs.build-image.outputs.image }}
-      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/fineract' }}
     steps:
-      - name: Checkout deployment files
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download jar
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-          sparse-checkout: |
-            deploy/digitalocean
-            config/docker/postgresql
+          name: fineract-jar-${{ github.run_id }}
+          path: bundle
 
       - name: Configure SSH
         env:
@@ -165,77 +151,78 @@ jobs:
           EOF
           chmod 600 ~/.ssh/config
 
-      - name: Prepare deployment bundle
+      - name: Write environment file
         env:
-          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           FINERACT_DB_PASSWORD: ${{ secrets.FINERACT_DB_PASSWORD }}
           FINERACT_MASTER_PASSWORD: ${{ secrets.FINERACT_MASTER_PASSWORD }}
           FINERACT_TIMEZONE: ${{ vars.FINERACT_TIMEZONE || 'Asia/Baku' }}
-          FINERACT_JAVA_XMX: ${{ vars.FINERACT_JAVA_XMX || '2g' }}
+          FINERACT_JAVA_XMX: ${{ vars.FINERACT_JAVA_XMX || '1g' }}
         run: |
-          for name in POSTGRES_PASSWORD FINERACT_DB_PASSWORD FINERACT_MASTER_PASSWORD; do
+          for name in FINERACT_DB_PASSWORD FINERACT_MASTER_PASSWORD; do
             value="${!name}"
             if [ -z "$value" ]; then
               echo "::error::Secret $name is required."
               exit 1
             fi
-            # Values are single-quoted in .env and in the DB init SQL, so a quote would break both.
+            # Values are single-quoted in the systemd environment file.
             if [[ "$value" == *"'"* ]]; then
               echo "::error::Secret $name must not contain a single quote (')."
               exit 1
             fi
           done
-
-          mkdir -p bundle/postgresql
-          cp deploy/digitalocean/docker-compose.yml bundle/
-          cp config/docker/postgresql/docker-entrypoint-initdb.d/01-init.sh bundle/postgresql/
           umask 077
-          cat > bundle/.env <<EOF
-          FINERACT_IMAGE='$IMAGE'
-          FINERACT_DB_USER='fineract'
-          POSTGRES_PASSWORD='$POSTGRES_PASSWORD'
-          FINERACT_DB_PASSWORD='$FINERACT_DB_PASSWORD'
-          FINERACT_MASTER_PASSWORD='$FINERACT_MASTER_PASSWORD'
-          FINERACT_TIMEZONE='$FINERACT_TIMEZONE'
+          cat > bundle/fineract.env <<EOF
           FINERACT_JAVA_XMX='$FINERACT_JAVA_XMX'
+          FINERACT_NODE_ID=1
+          FINERACT_SERVER_SSL_ENABLED=true
+          FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME=org.postgresql.Driver
+          FINERACT_HIKARI_JDBC_URL=jdbc:postgresql://127.0.0.1:5432/fineract_tenants
+          FINERACT_HIKARI_USERNAME=fineract
+          FINERACT_HIKARI_PASSWORD='$FINERACT_DB_PASSWORD'
+          FINERACT_HIKARI_MINIMUM_IDLE=3
+          FINERACT_HIKARI_MAXIMUM_POOL_SIZE=10
+          FINERACT_DEFAULT_TENANTDB_HOSTNAME=127.0.0.1
+          FINERACT_DEFAULT_TENANTDB_PORT=5432
+          FINERACT_DEFAULT_TENANTDB_UID=fineract
+          FINERACT_DEFAULT_TENANTDB_PWD='$FINERACT_DB_PASSWORD'
+          FINERACT_DEFAULT_TENANTDB_CONN_PARAMS=
+          FINERACT_DEFAULT_TENANTDB_TIMEZONE='$FINERACT_TIMEZONE'
+          FINERACT_DEFAULT_TENANTDB_IDENTIFIER=default
+          FINERACT_DEFAULT_TENANTDB_NAME=fineract_default
+          FINERACT_DEFAULT_TENANTDB_DESCRIPTION='Default Tenant'
+          FINERACT_DEFAULT_MASTER_PASSWORD='$FINERACT_MASTER_PASSWORD'
+          FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE=health,info
+          FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER=/var/lib/fineract
           EOF
 
-      - name: Upload deployment bundle
+      - name: Upload jar and environment file
         run: |
-          tar -C bundle -cf - . | ssh droplet "mkdir -p '$DEPLOY_PATH' && tar -C '$DEPLOY_PATH' -xf - && chmod 600 '$DEPLOY_PATH/.env'"
+          tar -C bundle -cf - fineract-provider.jar fineract.env | ssh droplet bash -c "'
+            set -euo pipefail
+            mkdir -p /opt/fineract/incoming
+            tar -C /opt/fineract/incoming -xf -
+            cd /opt/fineract
+            [ -f fineract-provider.jar ] && cp -f fineract-provider.jar fineract-provider.jar.prev
+            mv -f incoming/fineract-provider.jar fineract-provider.jar
+            mv -f incoming/fineract.env fineract.env
+            chmod 644 fineract-provider.jar
+            chmod 600 fineract.env
+            rmdir incoming
+          '"
           rm -rf bundle
 
-      - name: Log in to GHCR on droplet
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | ssh droplet "docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin"
-
-      - name: Pull and start the stack
-        run: |
-          ssh droplet bash -s -- "$DEPLOY_PATH" "$IMAGE" <<'EOF'
-          set -euo pipefail
-          deploy_path="$1"
-          image="$2"
-          cd "$deploy_path"
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          docker compose pull
-          docker compose up -d --remove-orphans
-          # Keep only the image that is running now.
-          docker images "${image%:*}" --format '{{.Repository}}:{{.Tag}}' \
-            | grep -vx -e "$image" -e "${image%:*}:latest" \
-            | xargs -r docker rmi || true
-          docker image prune -f
-          EOF
+      - name: Restart service
+        run: ssh droplet "sudo -n systemctl restart fineract"
 
       - name: Wait for Fineract to become healthy
         run: |
           ssh droplet "curl -fsk --retry 60 --retry-delay 10 --retry-all-errors --connect-timeout 10 \
             https://localhost:8443/fineract-provider/actuator/health"
 
-      - name: Show container logs
+      - name: Show service logs
         if: failure()
         run: |
-          ssh droplet "cd '$DEPLOY_PATH' && docker compose ps --all && docker compose logs --no-color --tail 300" || true
+          ssh droplet "systemctl status fineract --no-pager; journalctl -u fineract --no-pager -n 300" || true
 
       - name: Clean up SSH material
         if: always()

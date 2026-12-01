@@ -1,0 +1,59 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Installed once by setup-server.sh into /etc/systemd/system/fineract.service.
+# The jar and fineract.env in /opt/fineract are uploaded by .github/workflows/deploy-digitalocean.yml.
+
+[Unit]
+Description=Apache Fineract
+After=network-online.target postgresql.service
+Wants=network-online.target
+ConditionPathExists=/opt/fineract/fineract-provider.jar
+
+[Service]
+Type=simple
+User=fineract
+Group=fineract
+WorkingDirectory=/opt/fineract
+EnvironmentFile=/opt/fineract/fineract.env
+StateDirectory=fineract
+ExecStart=/usr/bin/java \
+    -Xmx${FINERACT_JAVA_XMX} \
+    -XX:+UseStringDeduplication \
+    -Dfile.encoding=UTF-8 \
+    -Duser.timezone=UTC \
+    -Djava.security.egd=file:/dev/./urandom \
+    --add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED \
+    --add-opens=java.base/java.lang=ALL-UNNAMED \
+    --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
+    --add-opens=java.base/java.io=ALL-UNNAMED \
+    --add-opens=java.base/java.security=ALL-UNNAMED \
+    --add-opens=java.base/java.util=ALL-UNNAMED \
+    --add-opens=java.management/javax.management=ALL-UNNAMED \
+    --add-opens=java.naming/javax.naming=ALL-UNNAMED \
+    -jar /opt/fineract/fineract-provider.jar
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

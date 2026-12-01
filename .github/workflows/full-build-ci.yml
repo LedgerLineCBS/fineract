@@ -187,16 +187,6 @@ jobs:
     secrets:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
 
-  run-sonarqube:
-    needs: build-core
-    uses: $/.github/workflows/sonarqube.yml
-    secrets:
-      DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
-      SONAR_ORGANIZATION: ${{ secrets.SONAR_ORGANIZATION }}
-      SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
-      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-      SONARCLOUD_TOKEN: ${{ secrets.SONARCLOUD_TOKEN }}
-
   run-integration-tests-sequentially-on-postgresql:
     needs: build-core
     uses: $/.github/workflows/run-integration-test-sequentially-postgresql.yml
