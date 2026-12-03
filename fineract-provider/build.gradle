@@ -85,6 +85,7 @@ tasks.register('prepareInputYaml') {
     def versionToken = "${project.version}".toString()
     def fileSystemOperations = objects.newInstance(PrepareInputYamlOperations).fileSystemOperations
 
+    inputs.file(templateFile)
     outputs.file("${buildDir}/tmp/swagger/fineract-input.yaml")
 
     doLast {
